@@ -1,0 +1,55 @@
+name: oracle-snipe
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  snipe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install OCI SDK
+        run: pip install oci
+      - name: Write OCI config
+        env:
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_USER: ${{ secrets.OCI_USER_OCID }}
+          OCI_FP: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TEN: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_REG: ${{ secrets.OCI_REGION }}
+        run: |
+          printf '%s' "$OCI_PRIVATE_KEY" > "$GITHUB_WORKSPACE/oci_api_key.pem"
+          chmod 600 "$GITHUB_WORKSPACE/oci_api_key.pem"
+          {
+            echo "[DEFAULT]"
+            echo "user=$OCI_USER"
+            echo "fingerprint=$OCI_FP"
+            echo "tenancy=$OCI_TEN"
+            echo "region=$OCI_REG"
+            echo "key_file=$GITHUB_WORKSPACE/oci_api_key.pem"
+          } > "$GITHUB_WORKSPACE/config"
+      - name: Snipe (bounded run)
+        run: |
+          timeout 720 python3 snatch.py || true
+          cat status.json || true
+      - name: On success, disable this workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if grep -q '"state": "success"' status.json 2>/dev/null; then
+            echo "SUCCESS - instance created:"
+            cat status.json
+            gh workflow disable oracle-snipe --repo "$GITHUB_REPOSITORY" || true
+          else
+            echo "No capacity this run."
+          fi
