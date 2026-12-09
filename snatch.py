@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Oracle Cloud Always Free A1.Flex snatcher for ap-tokyo-1.
 
-Ensures the VCN/subnet exist, then loops LaunchInstance until capacity
-appears. Writes status.json next to itself; on success records the
-instance OCID and public IP and exits 0.
-Run with --discover to only validate credentials and resolve parameters.
+Ensures the VCN/subnet exist, then loops LaunchInstance with adaptive
+AIMD rate-limit backoff and jitter until capacity appears. Writes status.json
+atomically next to itself; on success records the instance OCID and public IP
+and exits 0. Run with --discover to validate credentials and resolve params.
 """
 import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+import random
 import sys
 import time
 from datetime import datetime, timezone
@@ -33,30 +37,80 @@ from oci.core.models import (
 BASE = Path(__file__).resolve().parent
 CONFIG_PATH = str(BASE / "config")
 STATUS_PATH = BASE / "status.json"
+STATUS_TMP_PATH = BASE / "status.json.tmp"
 LOG_PATH = BASE / "snatch.log"
 
 DISPLAY_NAME = "japan-oracle"
 SHAPE = "VM.Standard.A1.Flex"
-SHAPE_CONFIGS = [(2.0, 12.0), (1.0, 6.0)]  # (ocpus, memory_gbs), rotated per attempt
+SHAPE_CONFIGS = [(1.0, 6.0), (2.0, 12.0)]  # (ocpus, memory_gbs), advance only on OOC
 VCN_NAME = "tokyo-vcn"
 SUBNET_NAME = "tokyo-subnet"
 VCN_CIDR = "10.0.0.0/16"
 SUBNET_CIDR = "10.0.0.0/24"
 IMAGE_PREFIX = "Canonical-Ubuntu-24.04-Minimal-aarch64"
-RETRY_SLEEP = 60
-RATE_LIMIT_SLEEP = 180
+
+CLIENT_TIMEOUT = (10, 60)
+MIN_SLEEP = 65.0
+INIT_SLEEP = 85.0
+MAX_SLEEP = 240.0
+BACKOFF_STEP = 15.0
+DECAY_STEP = 2.0
+DECAY_AFTER_OK = 10
+RATE_LIMIT_FLOOR = 150.0
+FATAL_RETRY_SLEEP = 600.0
+
+
+class UtcIsoFormatter(logging.Formatter):
+    def format(self, record):
+        ts = datetime.now(timezone.utc).isoformat()
+        return f"{ts} {record.getMessage()}"
+
+
+def setup_logger():
+    logger = logging.getLogger("oracle-snatch")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    logger.propagate = False
+
+    formatter = UtcIsoFormatter()
+
+    file_handler = RotatingFileHandler(
+        LOG_PATH, maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8"
+    )
+    file_handler.setFormatter(formatter)
+
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(formatter)
+
+    logger.addHandler(file_handler)
+    logger.addHandler(stream_handler)
+    return logger
+
+
+LOGGER = setup_logger()
 
 
 def log(msg):
-    line = f"{datetime.now(timezone.utc).isoformat()} {msg}"
-    print(line, flush=True)
-    with LOG_PATH.open("a") as f:
-        f.write(line + "\n")
+    LOGGER.info(msg)
 
 
 def write_status(**kw):
     kw.setdefault("updated", datetime.now(timezone.utc).isoformat())
-    STATUS_PATH.write_text(json.dumps(kw, indent=1))
+    STATUS_TMP_PATH.write_text(json.dumps(kw, indent=1), encoding="utf-8")
+    os.replace(STATUS_TMP_PATH, STATUS_PATH)
+
+
+def parse_retry_after(headers):
+    if not headers:
+        return 0.0
+    for key, val in headers.items():
+        if str(key).lower() == "retry-after":
+            try:
+                parsed = float(val)
+                return parsed if parsed > 0 else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+    return 0.0
 
 
 def wait_for(getter, ocid, want="AVAILABLE", timeout=300):
@@ -177,28 +231,30 @@ def get_public_ip(compute, network, instance_id, tenancy):
 def main():
     config = oci.config.from_file(CONFIG_PATH)
     tenancy = config["tenancy"]
-    identity = oci.identity.IdentityClient(config)
-    network = oci.core.VirtualNetworkClient(config)
-    compute = oci.core.ComputeClient(config)
+    identity = oci.identity.IdentityClient(config, timeout=CLIENT_TIMEOUT)
+    network = oci.core.VirtualNetworkClient(config, timeout=CLIENT_TIMEOUT)
+    compute = oci.core.ComputeClient(config, timeout=CLIENT_TIMEOUT)
 
     if "--discover" in sys.argv:
         me = identity.get_user(config["user"]).data
         ad_name, image_id = resolve_ad_and_image(compute, identity, tenancy)
         print(json.dumps({
             "user_name": me.name,
-            "ad": ad_name, "subnet_id": find_subnet(network, tenancy),
+            "ad": ad_name,
+            "subnet_id": find_subnet(network, tenancy),
             "image_id": image_id,
         }, indent=1))
         return
 
-    pubkey = (BASE / "ssh_pub_key.txt").read_text().strip()
+    pubkey = (BASE / "ssh_pub_key.txt").read_text(encoding="utf-8").strip()
     ad_name, image_id = resolve_ad_and_image(compute, identity, tenancy)
     if not image_id:
         log("FATAL no image found")
-        write_status(state="fatal", error="no image")
+        write_status(state="fatal", last_error="no image")
         sys.exit(1)
     subnet_id = ensure_network(network, tenancy)
-    log(f"start ad={ad_name} subnet={subnet_id} image={image_id}")
+    log(f"start ad={ad_name} subnet={subnet_id} image={image_id} "
+        f"init_sleep={INIT_SLEEP:.1f}s")
 
     existing = find_existing(compute, tenancy)
     if existing:
@@ -210,17 +266,22 @@ def main():
         return
 
     attempt = 0
+    cfg_idx = 0
+    base_sleep = INIT_SLEEP
+    ok_streak = 0
+    ooc_count = 0
+    rl_count = 0
+    err_count = 0
+
     while True:
         attempt += 1
-        fd = f"FAULT-DOMAIN-{(attempt - 1) % 3 + 1}"
-        ocpus, mem = SHAPE_CONFIGS[(attempt - 1) % len(SHAPE_CONFIGS)]
+        ocpus, mem = SHAPE_CONFIGS[cfg_idx]
         cfg = f"{ocpus:g}c/{mem:g}g"
         details = LaunchInstanceDetails(
             availability_domain=ad_name,
             compartment_id=tenancy,
             display_name=DISPLAY_NAME,
             shape=SHAPE,
-            fault_domain=fd,
             shape_config=LaunchInstanceShapeConfigDetails(
                 ocpus=ocpus, memory_in_gbs=mem),
             source_details=InstanceSourceViaImageDetails(image_id=image_id),
@@ -244,26 +305,132 @@ def main():
                 inst = compute.get_instance(inst.id).data
             ip = get_public_ip(compute, network, inst.id, tenancy)
             log(f"instance state={inst.lifecycle_state} public_ip={ip}")
-            write_status(state="success", instance_id=inst.id, public_ip=ip,
-                         lifecycle=inst.lifecycle_state, attempts=attempt,
-                         ocpus=ocpus, memory_gbs=mem)
+            write_status(
+                state="success",
+                instance_id=inst.id,
+                public_ip=ip,
+                lifecycle=inst.lifecycle_state,
+                attempts=attempt,
+                ooc_count=ooc_count,
+                rl_count=rl_count,
+                err_count=err_count,
+                base_sleep=round(base_sleep, 1),
+                last_cfg=cfg,
+                ocpus=ocpus,
+                memory_gbs=mem,
+            )
             return
         except oci.exceptions.ServiceError as e:
             msg = f"{e.code} {e.message}"[:300]
             if e.status == 429 or "TooManyRequests" in str(e.code):
-                log(f"attempt={attempt} fd={fd} cfg={cfg} rate-limited; "
-                    f"sleep {RATE_LIMIT_SLEEP}s")
-                write_status(state="retrying", attempts=attempt, last_error=msg)
-                time.sleep(RATE_LIMIT_SLEEP)
-            elif "capacity" in e.message.lower() or "OutOfCapacity" in str(e.code):
-                log(f"attempt={attempt} fd={fd} cfg={cfg} out-of-capacity")
-                write_status(state="retrying", attempts=attempt, last_error=msg)
-                time.sleep(RETRY_SLEEP)
+                rl_count += 1
+                ok_streak = 0
+                base_sleep = min(MAX_SLEEP, base_sleep + BACKOFF_STEP)
+                retry_after = parse_retry_after(getattr(e, "headers", None))
+                sleep_s = max(base_sleep, RATE_LIMIT_FLOOR, retry_after) + random.uniform(10.0, 30.0)
+                log(f"attempt={attempt} cfg={cfg} rate-limited "
+                    f"(rl={rl_count}, base={base_sleep:.1f}s, retry_after={retry_after:.0f}s); "
+                    f"sleep {sleep_s:.1f}s")
+                write_status(
+                    state="retrying",
+                    attempts=attempt,
+                    ooc_count=ooc_count,
+                    rl_count=rl_count,
+                    err_count=err_count,
+                    base_sleep=round(base_sleep, 1),
+                    last_cfg=cfg,
+                    last_error=msg,
+                )
+                time.sleep(sleep_s)
+            elif "capacity" in str(e.message).lower() or "OutOfCapacity" in str(e.code) or "OutOfHostCapacity" in str(e.code):
+                ooc_count += 1
+                ok_streak += 1
+                if ok_streak >= DECAY_AFTER_OK:
+                    base_sleep = max(MIN_SLEEP, base_sleep - DECAY_STEP)
+                    ok_streak = 0
+                sleep_s = base_sleep + random.uniform(3.0, 12.0)
+                log(f"attempt={attempt} cfg={cfg} out-of-capacity "
+                    f"(ooc={ooc_count}, streak={ok_streak}, base={base_sleep:.1f}s); "
+                    f"sleep {sleep_s:.1f}s")
+                write_status(
+                    state="retrying",
+                    attempts=attempt,
+                    ooc_count=ooc_count,
+                    rl_count=rl_count,
+                    err_count=err_count,
+                    base_sleep=round(base_sleep, 1),
+                    last_cfg=cfg,
+                    last_error=msg,
+                )
+                cfg_idx = (cfg_idx + 1) % len(SHAPE_CONFIGS)
+                time.sleep(sleep_s)
+            elif e.status in (401, 403, 404):
+                err_count += 1
+                ok_streak = 0
+                log(f"attempt={attempt} cfg={cfg} ERROR {e.status} {msg}; "
+                    f"sleep {FATAL_RETRY_SLEEP:.0f}s")
+                write_status(
+                    state="retrying",
+                    attempts=attempt,
+                    ooc_count=ooc_count,
+                    rl_count=rl_count,
+                    err_count=err_count,
+                    base_sleep=round(base_sleep, 1),
+                    last_cfg=cfg,
+                    last_error=msg,
+                )
+                time.sleep(FATAL_RETRY_SLEEP)
             else:
-                log(f"attempt={attempt} fd={fd} cfg={cfg} ERROR {e.status} {msg}; "
-                    f"sleep {RETRY_SLEEP}s")
-                write_status(state="retrying", attempts=attempt, last_error=msg)
-                time.sleep(RETRY_SLEEP)
+                err_count += 1
+                ok_streak = 0
+                sleep_s = base_sleep + random.uniform(5.0, 15.0)
+                log(f"attempt={attempt} cfg={cfg} ERROR {e.status} {msg}; "
+                    f"sleep {sleep_s:.1f}s")
+                write_status(
+                    state="retrying",
+                    attempts=attempt,
+                    ooc_count=ooc_count,
+                    rl_count=rl_count,
+                    err_count=err_count,
+                    base_sleep=round(base_sleep, 1),
+                    last_cfg=cfg,
+                    last_error=msg,
+                )
+                time.sleep(sleep_s)
+        except oci.exceptions.RequestException as e:
+            err_count += 1
+            ok_streak = 0
+            msg = f"RequestException {e}"[:300]
+            sleep_s = base_sleep + random.uniform(5.0, 15.0)
+            log(f"attempt={attempt} cfg={cfg} NET_ERROR {msg}; sleep {sleep_s:.1f}s")
+            write_status(
+                state="retrying",
+                attempts=attempt,
+                ooc_count=ooc_count,
+                rl_count=rl_count,
+                err_count=err_count,
+                base_sleep=round(base_sleep, 1),
+                last_cfg=cfg,
+                last_error=msg,
+            )
+            time.sleep(sleep_s)
+        except Exception as e:
+            err_count += 1
+            ok_streak = 0
+            msg = f"{type(e).__name__}: {e}"[:300]
+            sleep_s = base_sleep + random.uniform(5.0, 15.0)
+            log(f"attempt={attempt} cfg={cfg} UNEXPECTED_ERROR {msg}; sleep {sleep_s:.1f}s")
+            write_status(
+                state="retrying",
+                attempts=attempt,
+                ooc_count=ooc_count,
+                rl_count=rl_count,
+                err_count=err_count,
+                base_sleep=round(base_sleep, 1),
+                last_cfg=cfg,
+                last_error=msg,
+            )
+            time.sleep(sleep_s)
 
 
 if __name__ == "__main__":
